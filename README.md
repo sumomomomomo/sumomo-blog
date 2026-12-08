@@ -141,6 +141,30 @@ jobs, searches records, and views record/document metadata.
 - **Post-login redirect:** `/pos/`
 - Upload limit: 10 MiB ZIP (`client_max_body_size 11m` in Nginx)
 
+### Batch saving
+
+Reviewers can select up to 20 ZIP files, one case folder, or a parent folder whose
+immediate child folders are cases, then click **Start batch** once. Each folder's
+name becomes its eRef; the existing processing pipeline reads the rep and client
+from its PDFs. A folder containing an unsupported or unsafe file fails as a whole,
+while valid sibling folders continue. Each resulting ZIP must fit the 10 MiB limit.
+
+The report shows saved, skipped, failed, and unresolved duplicate items. Resolve
+each duplicate with **Skip** or **Keep both**. **Retry failed** reuses the failed
+uploads' request keys and leaves successful or skipped items alone. An archive
+marked Saved remains saved if later processing fails; its processing result is
+shown separately.
+
+The folder summary shows server totals and per-rep counts, including pending
+processing and confirmed extra copies, with unassigned cases shown separately.
+Counts refresh after saves, processing, edits, and deletion, or with **Refresh counts**.
+Selected files and the report remain in the current tab; saved archives remain on
+the server after the tab closes. The existing single-ZIP form remains available.
+
+Deploy [backend PR #9](https://github.com/sumomomomomo/pos-doc-backend/pull/9) before
+deploying this frontend. It supplies replay-safe uploads, explicit duplicate
+retention, and the statistics endpoint.
+
 ### Frontend commands
 
 ```bash

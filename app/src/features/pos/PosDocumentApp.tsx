@@ -9,8 +9,10 @@ import {
   networkError,
   type PosRecordDetail,
 } from "./api";
+import BatchUploadPanel from "./components/BatchUploadPanel";
 import RecordDetail from "./components/RecordDetail";
 import SearchPanel from "./components/SearchPanel";
+import StatisticsPanel from "./components/StatisticsPanel";
 import UploadPanel from "./components/UploadPanel";
 
 export type AuthState = "LOADING" | "SIGNED_OUT" | "SIGNED_IN" | "BACKEND_UNAVAILABLE";
@@ -243,12 +245,25 @@ export default function PosDocumentApp() {
         </div>
       </section>
 
+      {/* Visible to every signed-in role. It re-reads the counts whenever the
+          search refresh token is bumped (upload completed, metadata update,
+          delete) and on a manual refresh, which is how a folder whose details
+          are still settling gets picked up. */}
+      <StatisticsPanel onUnauthorized={handleUnauthorized} refreshToken={searchRefreshToken} />
+
       {isReviewer ? (
-        <UploadPanel
-          onUnauthorized={handleUnauthorized}
-          onJobUpdate={() => {}}
-          onCompleted={handleUploadCompleted}
-        />
+        <>
+          <BatchUploadPanel
+            onUnauthorized={handleUnauthorized}
+            onSaved={refreshSearch}
+            onProcessingCompleted={refreshSearch}
+          />
+          <UploadPanel
+            onUnauthorized={handleUnauthorized}
+            onJobUpdate={() => {}}
+            onCompleted={handleUploadCompleted}
+          />
+        </>
       ) : null}
 
       <SearchPanel
