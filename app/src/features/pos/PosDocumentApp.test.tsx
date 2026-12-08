@@ -28,6 +28,7 @@ vi.mock("./api", async (importOriginal) => {
     verifyRecord: vi.fn(),
     getIngestionJob: vi.fn(),
     uploadZip: vi.fn(),
+    getPosRecordStatistics: vi.fn(),
   };
 });
 
@@ -42,6 +43,14 @@ const mockDeleteRecord = vi.mocked(api.deleteRecord);
 const mockVerifyRecord = vi.mocked(api.verifyRecord);
 const mockGetJob = vi.mocked(api.getIngestionJob);
 const mockUpload = vi.mocked(api.uploadZip);
+const mockStatistics = vi.mocked(api.getPosRecordStatistics);
+
+// Default folder summary so the summary panel never renders an error state by accident.
+const statisticsFixture = {
+  totalFolders: 1,
+  unassignedFolders: 0,
+  byConsultant: [{ consultantName: "Con Sul", folderCount: 1 }],
+};
 
 type SearchResult = Awaited<ReturnType<typeof api.searchRecords>>;
 
@@ -87,6 +96,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockGetRecord.mockResolvedValue({ ok: true, record: recordDetail });
   mockGetDocuments.mockResolvedValue({ ok: true, documents: [] });
+  mockStatistics.mockResolvedValue({ ok: true, statistics: statisticsFixture });
 });
 
 afterEach(() => {
@@ -144,6 +154,9 @@ describe("roles", () => {
     render(<PosDocumentApp />);
     await screen.findByText(/Roles: USER/);
     expect(screen.queryByText(/Upload POS archive/i)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { name: "Batch upload archives" }),
+    ).not.toBeInTheDocument();
   });
 
   it("shows upload panel for REVIEWER", async () => {
@@ -1284,6 +1297,55 @@ describe("401 clears previously visible PII", () => {
     expect(await screen.findByRole("button", { name: /sign in with google/i })).toBeInTheDocument();
     expect(screen.queryByText(/Jane Sample/)).not.toBeInTheDocument();
     expect(screen.queryByText(/Test User/)).not.toBeInTheDocument();
+  });
+});
+
+describe("folder summary", () => {
+  it("shows the saved-folder counts to a USER without the upload panel", async () => {
+    mockCurrentUser.mockResolvedValue({ ok: true, user: signedInUser });
+    render(<PosDocumentApp />);
+
+    expect(await screen.findByText("Folder summary")).toBeInTheDocument();
+    expect(await screen.findByText("Folders saved")).toBeInTheDocument();
+    expect(await screen.findByText("Con Sul")).toBeInTheDocument();
+    expect(screen.queryByText(/Upload POS archive/i)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { name: "Batch upload archives" }),
+    ).not.toBeInTheDocument();
+    expect(mockStatistics).toHaveBeenCalledWith(expect.any(AbortSignal));
+  });
+
+  it("clears private UI when the folder summary reports a 401", async () => {
+    mockCurrentUser.mockResolvedValue({ ok: true, user: signedInUser });
+    mockStatistics.mockResolvedValue({
+      ok: false,
+      error: { status: 401, code: "unauthorized", title: "Unauthorized", detail: "" },
+    });
+    render(<PosDocumentApp />);
+
+    expect(await screen.findByRole("button", { name: /sign in with google/i })).toBeInTheDocument();
+    expect(screen.queryByText(/Test User/)).not.toBeInTheDocument();
+  });
+
+  it("re-reads the counts after a delete so the totals stay current", async () => {
+    mockDeleteRecord.mockResolvedValue({ ok: true });
+    await showReviewerRecord();
+    await waitFor(() => expect(mockStatistics).toHaveBeenCalledTimes(1));
+
+    await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await userEvent.click(screen.getByRole("button", { name: "Confirm delete" }));
+
+    await waitFor(() => expect(mockStatistics).toHaveBeenCalledTimes(2));
+  });
+
+  it("offers a manual refresh for folders that are still settling", async () => {
+    mockCurrentUser.mockResolvedValue({ ok: true, user: signedInUser });
+    render(<PosDocumentApp />);
+    await screen.findByText("Folder summary");
+
+    await userEvent.click(screen.getByRole("button", { name: "Refresh counts" }));
+
+    await waitFor(() => expect(mockStatistics).toHaveBeenCalledTimes(2));
   });
 });
 

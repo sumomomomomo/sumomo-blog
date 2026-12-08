@@ -214,6 +214,8 @@ export interface PosRecordDetail {
   uploadedAt: string;
   updatedAt: string;
   version: number;
+  /** Set when this record is a retained copy of an already-saved folder. */
+  duplicateOfPosRecordId?: string | null;
   documents: PosDocument[];
 }
 
@@ -241,6 +243,8 @@ function parseRecordDetail(body: unknown, fallbackId: string): PosRecordDetail {
     uploadedAt: typeof record.uploadedAt === "string" ? record.uploadedAt : "",
     updatedAt: typeof record.updatedAt === "string" ? record.updatedAt : "",
     version: typeof record.version === "number" ? record.version : 0,
+    duplicateOfPosRecordId:
+      typeof record.duplicateOfPosRecordId === "string" ? record.duplicateOfPosRecordId : null,
     documents: [],
   };
 }
@@ -359,6 +363,54 @@ export async function getRecordDocuments(
   }
 }
 
+// --- Statistics (folder summary) ---
+
+export interface PosRecordConsultantCount {
+  consultantName: string;
+  folderCount: number;
+}
+
+/** Counts of saved folders; pending and retained-copy folders are included. */
+export interface PosRecordStatistics {
+  totalFolders: number;
+  unassignedFolders: number;
+  byConsultant: PosRecordConsultantCount[];
+}
+
+export async function getPosRecordStatistics(
+  signal?: AbortSignal,
+): Promise<{ ok: true; statistics: PosRecordStatistics } | { ok: false; error: ApiError }> {
+  try {
+    const response = await request("/pos-records/statistics", { signal });
+    if (!response.ok) {
+      return { ok: false, error: await parseErrorResponse(response) };
+    }
+    const body: unknown = await response.json();
+    const record = (body ?? {}) as Record<string, unknown>;
+    const rows = Array.isArray(record.byConsultant) ? record.byConsultant : [];
+    const byConsultant: PosRecordConsultantCount[] = [];
+    for (const item of rows) {
+      const row = (item ?? {}) as Record<string, unknown>;
+      if (typeof row.consultantName !== "string") continue;
+      byConsultant.push({
+        consultantName: row.consultantName,
+        folderCount: typeof row.folderCount === "number" ? row.folderCount : 0,
+      });
+    }
+    return {
+      ok: true,
+      statistics: {
+        totalFolders: typeof record.totalFolders === "number" ? record.totalFolders : 0,
+        unassignedFolders:
+          typeof record.unassignedFolders === "number" ? record.unassignedFolders : 0,
+        byConsultant,
+      },
+    };
+  } catch {
+    return { ok: false, error: networkError() };
+  }
+}
+
 // --- Ingestion job polling ---
 
 export interface IngestionJob {
@@ -411,6 +463,20 @@ export interface UploadOptions {
   signal: AbortSignal;
 }
 
+/** "REJECT" reports an already-saved folder; "KEEP_BOTH" saves it as its own copy. */
+export type DuplicateAction = "REJECT" | "KEEP_BOTH";
+
+/**
+ * Optional replay-safety options. They are only sent when this argument is
+ * supplied, so legacy callers keep sending exactly the same request.
+ */
+export interface UploadOptionsExtras {
+  /** Re-sending the same key returns the same accepted folder instead of duplicating it. */
+  idempotencyKey?: string;
+  /** Defaults to "REJECT" when these options are supplied. */
+  duplicateAction?: DuplicateAction;
+}
+
 export class UploadCancelledError extends Error {
   constructor() {
     super("Upload cancelled");
@@ -420,7 +486,10 @@ export class UploadCancelledError extends Error {
 
 export const UPLOAD_MAX_BYTES = 10 * 1024 * 1024; // 10 MiB per OpenAPI contract
 
-export function uploadZip(options: UploadOptions): Promise<UploadResult> {
+export function uploadZip(
+  options: UploadOptions,
+  extras?: UploadOptionsExtras,
+): Promise<UploadResult> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `${API_BASE}/pos-records`);
@@ -480,6 +549,13 @@ export function uploadZip(options: UploadOptions): Promise<UploadResult> {
     formData.append("file", options.file);
     if (options.policyNumber) {
       formData.append("policyNumber", options.policyNumber);
+    }
+    if (extras) {
+      // Only sent by callers that opt in: keeps every pre-existing caller byte-identical.
+      if (extras.idempotencyKey) {
+        xhr.setRequestHeader("Idempotency-Key", extras.idempotencyKey);
+      }
+      formData.append("duplicateAction", extras.duplicateAction ?? "REJECT");
     }
     // Send the CSRF header without setting the multipart boundary manually.
     for (const [name, value] of Object.entries(csrfHeaders())) {

@@ -78,7 +78,7 @@ async function bodyBuffer(req, maxBytes = 11 * 1024 * 1024) {
 }
 
 function recordResponse(record) {
-  const { documents, archive, ...publicRecord } = record;
+  const { documents, archive, contentHash, ...publicRecord } = record;
   return publicRecord;
 }
 
@@ -88,6 +88,17 @@ function normalizedIdentifier(value) {
 
 function normalizedName(value) {
   return value?.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, ' ');
+}
+
+// Display form used to group consultant folders: NFKC, collapse whitespace, title-case words.
+function consultantDisplay(value) {
+  return (value ?? '')
+    .normalize('NFKC')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .split(' ')
+    .map((word) => (word ? word.charAt(0).toUpperCase() + word.slice(1) : word))
+    .join(' ');
 }
 
 function nameSimilarity(left, right) {
@@ -164,6 +175,10 @@ export function createPosMockMiddleware(role = 'REVIEWER') {
   const jobs = new Map();
   let signedOut = false;
   const userRole = role === 'USER' ? 'USER' : 'REVIEWER';
+  // Consistent mock login: idempotency keys and statistics are scoped to this single local user.
+  const userScope = 'local@example.test';
+  // `${userScope}|${key}` -> { fingerprint, posRecordId, jobId }
+  const idempotency = new Map();
 
   return async (req, res, next) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -208,7 +223,7 @@ export function createPosMockMiddleware(role = 'REVIEWER') {
             ? nameSimilarity(normalizedName(item.consultantName), normalizedName(query.consultantName)) >= threshold
             : normalizedName(item.consultantName) === normalizedName(query.consultantName))));
         const size = 20;
-        return json(res, 200, { items: matched.slice(page * size, (page + 1) * size).map(({ documents, archive, sourceArchive, uploadedBy, version, ...summary }) => summary), page, size, totalElements: matched.length, totalPages: Math.ceil(matched.length / size) });
+        return json(res, 200, { items: matched.slice(page * size, (page + 1) * size).map(({ documents, archive, sourceArchive, uploadedBy, version, contentHash, ...summary }) => summary), page, size, totalElements: matched.length, totalPages: Math.ceil(matched.length / size) });
       }
       if (path === '/pos-records/search-page-archive' && method === 'POST') {
         if (userRole !== 'REVIEWER') return problem(res, 403, 'FORBIDDEN', 'Reviewer role is required.');
@@ -251,17 +266,60 @@ export function createPosMockMiddleware(role = 'REVIEWER') {
         const eocd = archive.lastIndexOf(Buffer.from('504b0506', 'hex'));
         if (!file.name.toLowerCase().endsWith('.zip') || archive.subarray(0, 2).toString() !== 'PK' || eocd < archive.length - 65557 || eocd < 0) return problem(res, 415, 'UNSUPPORTED_MEDIA_TYPE', 'Select a valid ZIP archive.');
         const policyNumber = String(form.get('policyNumber') ?? '').trim() || null;
-        if (policyNumber && [...records.values()].some((item) => normalizedIdentifier(item.policyNumber) === normalizedIdentifier(policyNumber))) return problem(res, 409, 'DUPLICATE_POLICY_NUMBER', 'That policy number is already used.');
+        const duplicateAction = String(form.get('duplicateAction') ?? 'REJECT');
+        if (!['REJECT', 'KEEP_BOTH'].includes(duplicateAction)) return problem(res, 400, 'INVALID_DUPLICATE_ACTION', 'Select a supported duplicate action.');
+        const filename = file.name.replace(/\\/g, '/').split('/').pop();
+        const eref = filename.slice(0, -4).trim();
+        if (!normalizedIdentifier(eref) || [...eref].length > 256) return problem(res, 400, 'INVALID_ARCHIVE_FILENAME', 'The archive name must contain a valid eRef.');
+        const contentHash = createHash('sha256').update(archive).digest('hex');
+        // Fingerprint binds an Idempotency-Key to the exact upload (content, filename, policy, action, user scope).
+        const fingerprint = createHash('sha256').update(JSON.stringify([contentHash, filename, policyNumber, duplicateAction, userScope])).digest('hex');
+        const rawKey = req.headers['idempotency-key'];
+        const idempotencyKey = String(rawKey ?? '');
+        if (rawKey !== undefined && !/^[!-~]{1,200}$/.test(idempotencyKey)) return problem(res, 400, 'INVALID_IDEMPOTENCY_KEY', 'Use a non-empty bounded ASCII token.');
+        const idempotencySlot = `${userScope}|${idempotencyKey}`;
+        const replay = idempotencyKey ? idempotency.get(idempotencySlot) : undefined;
+        if (replay) {
+          if (replay.fingerprint !== fingerprint) return problem(res, 409, 'IDEMPOTENCY_KEY_REUSED', 'That Idempotency-Key was already used for a different upload.');
+          res.setHeader('Location', `/api/v1/pos-records/${replay.posRecordId}`);
+          return json(res, 202, { posRecordId: replay.posRecordId, jobId: replay.jobId, status: 'UPLOADED' });
+        }
+        const normEref = normalizedIdentifier(eref);
+        const normPolicy = normalizedIdentifier(policyNumber);
+        const erefMatch = [...records.values()].find(item => normalizedIdentifier(item.erefNumber) === normEref);
+        const policyMatch = normPolicy ? [...records.values()].find(item => normalizedIdentifier(item.policyNumber) === normPolicy) : undefined;
+        if (duplicateAction === 'REJECT') {
+          if (erefMatch) return problem(res, 409, 'DUPLICATE_EREF_NUMBER', 'That eRef is already saved.');
+          if (policyMatch) return problem(res, 409, 'DUPLICATE_POLICY_NUMBER', 'That policy number is already used.');
+        }
         const id = randomUUID();
         const jobId = randomUUID();
-        const eref = `EREF-MOCK-${id.slice(0, 8).toUpperCase()}`;
         const item = makeRecord(id, eref, policyNumber, 'Uploaded example', 'REVIEW_REQUIRED');
-        item.sourceArchive = { id: randomUUID(), originalFilename: file.name, contentType: 'application/zip', byteSize: file.size, sha256: createHash('sha256').update(archive).digest('hex') };
+        item.duplicateOfPosRecordId = (erefMatch ?? policyMatch)?.id ?? null;
+        item.contentHash = contentHash;
+        item.sourceArchive = { id: randomUUID(), originalFilename: file.name, contentType: 'application/zip', byteSize: file.size, sha256: contentHash };
         item.archive = archive;
         records.set(id, item);
         jobs.set(jobId, { id: jobId, status: 'COMPLETED', attemptCount: 1, errorCode: null, errorMessage: null });
+        if (idempotencyKey) idempotency.set(idempotencySlot, { fingerprint, posRecordId: id, jobId });
         res.setHeader('Location', `/api/v1/pos-records/${id}`);
         return json(res, 202, { posRecordId: id, jobId, status: 'UPLOADED' });
+      }
+      if (path === '/pos-records/statistics' && method === 'GET') {
+        // Active folders only: deleted records are removed from `records`, so they are already excluded.
+        const groups = new Map();
+        let unassignedFolders = 0;
+        for (const item of records.values()) {
+          const norm = normalizedName(item.consultantName);
+          if (!norm) {
+            unassignedFolders += 1;
+            continue;
+          }
+          const existing = groups.get(norm);
+          if (existing) existing.folderCount += 1;
+          else groups.set(norm, { consultantName: consultantDisplay(item.consultantName), folderCount: 1 });
+        }
+        return json(res, 200, { totalFolders: records.size, unassignedFolders, byConsultant: [...groups.values()] });
       }
       const jobMatch = /^\/ingestion-jobs\/([^/]+)$/.exec(path);
       if (jobMatch && method === 'GET') {
